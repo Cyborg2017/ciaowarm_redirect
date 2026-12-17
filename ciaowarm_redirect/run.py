@@ -9,10 +9,8 @@ gateway can fall back to cloud access.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import re
-import shutil
 import signal
 import socket
 import struct
@@ -26,8 +24,6 @@ OPTIONS_PATH = "/data/options.json"
 CONFIG_ENTRIES_PATH = Path("/config/.storage/core.config_entries")
 NAT_CHAIN = "CW_LOCAL_NAT"
 POST_CHAIN = "CW_LOCAL_POST"
-BUNDLED_INTEGRATION_DIR = Path("/integration/ciaowarm_mqtt")
-TARGET_INTEGRATION_DIR = Path("/config/custom_components/ciaowarm_mqtt")
 
 
 def log(message: str):
@@ -56,35 +52,6 @@ def load_options() -> dict:
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
-
-
-def _file_digest(path: Path) -> str:
-    digest = hashlib.sha256()
-    digest.update(path.read_bytes())
-    return digest.hexdigest()
-
-
-def sync_integration() -> bool:
-    """Copy the bundled integration into /config/custom_components when missing or outdated."""
-    if not BUNDLED_INTEGRATION_DIR.is_dir():
-        log("Bundled integration files are missing; skip integration installation")
-        return False
-    changed = not TARGET_INTEGRATION_DIR.is_dir()
-    for source in BUNDLED_INTEGRATION_DIR.rglob("*"):
-        if source.is_dir() or "__pycache__" in source.parts:
-            continue
-        relative = source.relative_to(BUNDLED_INTEGRATION_DIR)
-        target = TARGET_INTEGRATION_DIR / relative
-        if not target.exists() or _file_digest(source) != _file_digest(target):
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, target)
-            changed = True
-    if changed:
-        log("Installed or updated Ciaowarm MQTT integration in "
-            f"{TARGET_INTEGRATION_DIR}; restart Home Assistant to load it")
-    else:
-        log(f"Ciaowarm MQTT integration is up to date in {TARGET_INTEGRATION_DIR}")
-    return changed
 
 
 def read_default_route() -> tuple[str, str]:
@@ -546,7 +513,6 @@ class AddonRedirect:
 
 
 def main():
-    sync_integration()
     options = load_options()
     try:
         return AddonRedirect(options).run()
