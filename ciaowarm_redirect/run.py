@@ -56,7 +56,11 @@ def detect_iptables() -> bool:
 
 
 def iptables(*args: str):
-    return run([IPTABLES_BIN, *args])
+    result = run([IPTABLES_BIN, *args])
+    if result.returncode != 0:
+        error = (result.stderr or result.stdout).strip().replace("\n", " ")[:300]
+        log(f"iptables failed ({result.returncode}) {' '.join(args)}: {error}")
+    return result
 
 
 def iptables_ok(*args: str) -> bool:
@@ -353,6 +357,7 @@ class AddonRedirect:
         self.router_mac_bytes = mac_bytes(self.router_mac)
         self.dnat_enabled = False
         self.original_ip_forward = read_ip_forward()
+        self.arp_error_logged = False
         self.stop = False
 
     def ensure_gateway(self) -> bool:
@@ -458,8 +463,10 @@ class AddonRedirect:
         try:
             self.arp_sock.send(reply)
             self.arp_sock.send(request)
-        except OSError:
-            pass
+        except OSError as err:
+            if not self.arp_error_logged:
+                log(f"ARP send failed: {err}")
+                self.arp_error_logged = True
 
     def poison_gateway(self):
         self.send_arp(self.own_mac_bytes, self.gateway_mac_bytes,
