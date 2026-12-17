@@ -24,6 +24,7 @@ OPTIONS_PATH = "/data/options.json"
 CONFIG_ENTRIES_PATH = Path("/config/.storage/core.config_entries")
 NAT_CHAIN = "CW_LOCAL_NAT"
 POST_CHAIN = "CW_LOCAL_POST"
+IPTABLES_BIN = "iptables"
 
 
 def log(message: str):
@@ -31,18 +32,35 @@ def log(message: str):
 
 
 def run(cmd: list[str], check: bool = False):
-    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    except OSError as err:
+        result = subprocess.CompletedProcess(cmd, 127, "", str(err))
     if check and result.returncode != 0:
         raise RuntimeError(f"Command failed: {' '.join(cmd)} -> {result.stderr.strip()}")
     return result
 
 
+def detect_iptables() -> bool:
+    """Pick a working iptables binary (nft or legacy)."""
+    global IPTABLES_BIN
+    for binary in ("iptables", "iptables-nft", "iptables-legacy"):
+        result = run([binary, "-t", "nat", "-L"])
+        if result.returncode == 0:
+            IPTABLES_BIN = binary
+            log(f"Using {binary} for NAT rules")
+            return True
+        error = (result.stderr or result.stdout).strip().replace("\n", " ")[:300]
+        log(f"{binary} probe failed (code {result.returncode}): {error}")
+    return False
+
+
 def iptables(*args: str):
-    return run(["iptables", *args])
+    return run([IPTABLES_BIN, *args])
 
 
 def iptables_ok(*args: str) -> bool:
-    return run(["iptables", *args]).returncode == 0
+    return run([IPTABLES_BIN, *args]).returncode == 0
 
 
 def load_options() -> dict:
@@ -232,21 +250,38 @@ def _is_xiaowo_gateway(ip: str) -> bool:
         return False
 
 
+def collect_scan_prefixes(ha_ip: str) -> list[str]:
+    """Return candidate /24 prefixes, preferring the Home Assistant subnet."""
+    prefixes: list[str] = []
+    if "." in ha_ip:
+        prefixes.append(ha_ip.rsplit(".", 1)[0])
+    result = run(["ip", "-4", "-o", "addr", "show", "scope", "global"])
+    for match in re.finditer(r"inet\s+(\d+\.\d+\.\d+\.\d+)/", result.stdout):
+        address = match.group(1)
+        if address.startswith("127."):
+            continue
+        prefix = address.rsplit(".", 1)[0]
+        if prefix not in prefixes:
+            prefixes.append(prefix)
+    return prefixes[:4]
+
+
 def discover_gateway(ha_ip: str) -> str | None:
-    """Scan the local /24 for the Xiaowo gateway debug page."""
-    if "." not in ha_ip:
+    """Scan local /24 subnets for the Xiaowo gateway debug page."""
+    prefixes = collect_scan_prefixes(ha_ip)
+    if not prefixes:
         return None
-    prefix = ha_ip.rsplit(".", 1)[0]
-    hosts = [f"{prefix}.{index}" for index in range(1, 255)]
-    hosts = [host for host in hosts if host != ha_ip]
-    with ThreadPoolExecutor(max_workers=64) as pool:
-        results = list(pool.map(_is_xiaowo_gateway, hosts))
-    found = [host for host, matched in zip(hosts, results) if matched]
-    if not found:
-        return None
-    if len(found) > 1:
-        log(f"Multiple Xiaowo gateways found: {', '.join(found)}; using {found[0]}")
-    return found[0]
+    for prefix in prefixes:
+        hosts = [f"{prefix}.{index}" for index in range(1, 255)]
+        hosts = [host for host in hosts if host != ha_ip]
+        with ThreadPoolExecutor(max_workers=64) as pool:
+            results = list(pool.map(_is_xiaowo_gateway, hosts))
+        found = [host for host, matched in zip(hosts, results) if matched]
+        if found:
+            if len(found) > 1:
+                log(f"Multiple Xiaowo gateways found: {', '.join(found)}; using {found[0]}")
+            return found[0]
+    return None
 
 
 def read_integration_options() -> dict:
@@ -298,7 +333,8 @@ class AddonRedirect:
             or options.get("mqtt_port")
             or 18830
         )
-        log(f"Using local ports HTTP {self.http_port}, MQTT {self.mqtt_port}")
+        log(f"Using local ports HTTP {self.http_port}, MQTT {self.mqtt_port}; "
+            f"HA IP {self.ha_ip}, interface {self.iface}, router {self.router_ip}")
         self.arp_sock: socket.socket | None = None
         try:
             self.arp_sock = socket.socket(
@@ -450,8 +486,9 @@ class AddonRedirect:
     def run(self):
         signal.signal(signal.SIGINT, self.handle_signal)
         signal.signal(signal.SIGTERM, self.handle_signal)
-        if not iptables_ok("-t", "nat", "-L"):
-            raise SystemExit("iptables is unavailable; full_access is required for this add-on")
+        if not detect_iptables():
+            raise SystemExit(
+                "iptables is unavailable; full_access and NET_ADMIN/NET_RAW privileges are required")
         next_scan = 0.0
         while not self.stop and not self.ensure_gateway():
             now = time.monotonic()
@@ -459,7 +496,8 @@ class AddonRedirect:
                 if self.gateway_ip:
                     log(f"Waiting for Xiaowo gateway {self.gateway_ip} to appear on the LAN")
                 else:
-                    log("Scanning LAN for a Xiaowo gateway...")
+                    prefixes = ", ".join(collect_scan_prefixes(self.ha_ip))
+                    log(f"Scanning LAN ({prefixes}) for a Xiaowo gateway...")
                 next_scan = now + 10
             time.sleep(1)
         if self.stop:
