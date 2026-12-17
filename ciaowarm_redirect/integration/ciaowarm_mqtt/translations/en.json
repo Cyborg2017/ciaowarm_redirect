@@ -1,0 +1,143 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Add Ciaowarm MQTT",
+        "description": "Enter your Ciaowarm account and choose the local proxy mode.",
+        "data": {
+          "phone": "Phone number",
+          "key": "Authorization key",
+          "local_mode": "Local mode"
+        },
+        "data_description": {
+          "phone": "Phone number used by the Ciaowarm app",
+          "key": "Authorization key for the Ciaowarm cloud API",
+          "local_mode": "Local only runs without cloud; Local first keeps cloud sync for the app; Cloud only disables the local proxy"
+        }
+      }
+    },
+    "error": {
+      "request_failed": "Request failed. Check your network and try again.",
+      "cloud_rejected": "Cloud account validation failed. Check the phone number and authorization key.",
+      "already_configured": "This account is already configured"
+    },
+    "abort": {
+      "already_configured": "This account is already configured"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Ciaowarm MQTT options",
+        "description": "Configure the local proxy mode, ports, and HA LAN address.",
+        "data": {
+          "local_mode": "Mode",
+          "local_mqtt_port": "Local MQTT port",
+          "local_http_port": "Local HTTP bootstrap port",
+          "local_host": "HA LAN address",
+          "local_product_key": "Product key (fallback)"
+        },
+        "data_description": {
+          "local_mode": "Local only: local control only; Local first: local preferred with cloud fallback and app sync; Cloud only: disable local proxy",
+          "local_mqtt_port": "Port that gateway MQTT is redirected to, default 18830; must match the router script",
+          "local_http_port": "Port for gateway HTTP bootstrap and the local status page, default 8080",
+          "local_host": "HA LAN IP used by the gateway to connect to the local proxy; auto-detected and filled by default, blank also auto-detects",
+          "local_product_key": "Used to derive the cloud broker host when cached MQTT info is missing; may be left empty"
+        }
+      }
+    }
+  },
+  "text": {
+    "mode.local_only": "Local only",
+    "mode.local_first": "Local first + cloud fallback",
+    "mode.cloud_only": "Cloud only",
+    "preset.away": "Away",
+    "preset.home": "Home",
+    "preset.sleep": "Sleep",
+    "state.online": "Online",
+    "state.offline": "Offline",
+    "state.waiting": "Waiting for gateway",
+    "state.flame_on": "Flame on",
+    "state.flame_off": "No flame",
+    "state.connected": "Connected",
+    "state.disconnected": "Disconnected",
+    "state.disabled": "Disabled",
+    "state.off": "Off",
+    "state.on": "On",
+    "device.gateway_name": "Ciaowarm Gateway {gateway_id}",
+    "entity.climate.name": "Thermostat",
+    "entity.climate.default_name": "Ciaowarm Thermostat",
+    "entity.sensor.thermostat_gateway_id": "Gateway ID",
+    "entity.sensor.thermostat_id": "Thermostat ID",
+    "entity.sensor.room_temp": "Room temperature",
+    "entity.sensor.room_temp_correct": "Corrected room temperature",
+    "entity.sensor.thermostat_online": "Thermostat online status",
+    "entity.sensor.thermostat_name": "Thermostat name",
+    "entity.sensor.ext_boiler_online": "Gateway online status",
+    "entity.sensor.ext_ch_water_temp": "Heating water temperature",
+    "entity.sensor.ext_dhw_water_temp": "Hot water temperature",
+    "entity.sensor.ext_flame": "Flame status",
+    "entity.sensor.ext_error_code": "Fault code",
+    "entity.sensor.connection_mode": "Current connection mode",
+    "entity.sensor.local_connected": "Local MQTT connection",
+    "entity.sensor.cloud_sync": "Cloud sync status",
+    "entity.sensor.wifi_signal": "Gateway WiFi signal",
+    "entity.switch.ext_auto_ctrl": "Auto control",
+    "entity.switch.ch_enable": "Heating enable",
+    "entity.switch.dhw_enable": "Hot water enable",
+    "entity.number.trg_temp_leave": "Away target temperature",
+    "entity.number.trg_temp_home": "Home target temperature",
+    "entity.number.trg_temp_sleep": "Sleep target temperature",
+    "entity.water_heater.life": "Domestic hot water",
+    "entity.water_heater.heating": "Heating water",
+    "logbook.mode_changed": "Mode changed from \"{old}\" to \"{new}\"",
+    "error.unknown": "Unknown error",
+    "error.local_offline_no_fallback": "Local MQTT is disconnected and local-only mode prevents cloud fallback",
+    "error.command_network": "Failed to send command. Check your network and try again.",
+    "error.command_failed": "Command failed: {message}",
+    "direction.local_to_cloud": "System",
+    "direction.cloud_broker": "Cloud MQTT",
+    "direction.cloud_to_gateway": "Cloud to gateway",
+    "direction.gateway_to_local": "Gateway to local",
+    "direction.ha_to_gateway": "HA to gateway",
+    "system.cloud_connected": "Gateway {gateway_id} connected to cloud broker",
+    "dashboard.title": "Ciaowarm local proxy status",
+    "dashboard.local_mqtt": "Local MQTT",
+    "dashboard.started": "Started",
+    "dashboard.disabled": "Disabled",
+    "dashboard.offline_mode": "Offline mode",
+    "dashboard.local_address": "Local address",
+    "dashboard.unknown": "Unknown",
+    "dashboard.mqtt_port": "MQTT port",
+    "dashboard.cloud_sync": "Cloud sync",
+    "dashboard.on": "On",
+    "dashboard.off": "Off",
+    "dashboard.uptime": "Uptime",
+    "dashboard.minutes": "min",
+    "dashboard.seconds": "s",
+    "dashboard.counters": "Message counters",
+    "dashboard.counter_reports": "reports",
+    "dashboard.counter_cloud_commands": "cloud commands",
+    "dashboard.counter_local_commands": "local commands",
+    "dashboard.gateway": "Gateway",
+    "dashboard.local_state": "Local",
+    "dashboard.cloud_state": "Cloud",
+    "dashboard.connected": "online",
+    "dashboard.not_connected": "offline",
+    "dashboard.last_update": "Last report",
+    "dashboard.seconds_ago": "s ago",
+    "dashboard.wifi": "WiFi",
+    "dashboard.connect_disconnect": "Connect/disconnect count",
+    "dashboard.no_gateways": "No gateway records",
+    "dashboard.messages_title": "MQTT messages (latest 120)",
+    "dashboard.col_time": "Time",
+    "dashboard.col_direction": "Direction",
+    "dashboard.col_topic": "Topic",
+    "dashboard.col_payload": "Payload",
+    "dashboard.loading": "Loading...",
+    "dashboard.no_messages": "No messages",
+    "dashboard.last_refresh": "Last refreshed: ",
+    "dashboard.auto_refresh": " (auto refresh every 3s)",
+    "dashboard.refresh_failed": "Refresh failed: "
+  }
+}

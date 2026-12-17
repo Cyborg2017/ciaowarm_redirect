@@ -1,0 +1,558 @@
+#!/usr/bin/env python3
+"""Redirect Xiaowo gateway HTTP (80) / MQTT (1883) traffic to the HA local proxy.
+
+Runs inside a Home Assistant add-on with host networking. It uses ARP steering so
+the gateway sends its traffic to this host, then DNAT forwards only the gateway's
+ports 80/1883 to the Ciaowarm MQTT integration local HTTP/MQTT ports. A health
+check removes the DNAT rules when the HA local ports are unavailable so the
+gateway can fall back to cloud access.
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import shutil
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+OPTIONS_PATH = "/data/options.json"
+CONFIG_ENTRIES_PATH = Path("/config/.storage/core.config_entries")
+NAT_CHAIN = "CW_LOCAL_NAT"
+POST_CHAIN = "CW_LOCAL_POST"
+BUNDLED_INTEGRATION_DIR = Path("/integration/ciaowarm_mqtt")
+TARGET_INTEGRATION_DIR = Path("/config/custom_components/ciaowarm_mqtt")
+
+
+def log(message: str):
+    print(f"{time.strftime('%H:%M:%S')} {message}", flush=True)
+
+
+def run(cmd: list[str], check: bool = False):
+    result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    if check and result.returncode != 0:
+        raise RuntimeError(f"Command failed: {' '.join(cmd)} -> {result.stderr.strip()}")
+    return result
+
+
+def iptables(*args: str):
+    return run(["iptables", *args])
+
+
+def iptables_ok(*args: str) -> bool:
+    return run(["iptables", *args]).returncode == 0
+
+
+def load_options() -> dict:
+    try:
+        with open(OPTIONS_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _file_digest(path: Path) -> str:
+    digest = hashlib.sha256()
+    digest.update(path.read_bytes())
+    return digest.hexdigest()
+
+
+def sync_integration() -> bool:
+    """Copy the bundled integration into /config/custom_components when missing or outdated."""
+    if not BUNDLED_INTEGRATION_DIR.is_dir():
+        log("Bundled integration files are missing; skip integration installation")
+        return False
+    changed = not TARGET_INTEGRATION_DIR.is_dir()
+    for source in BUNDLED_INTEGRATION_DIR.rglob("*"):
+        if source.is_dir() or "__pycache__" in source.parts:
+            continue
+        relative = source.relative_to(BUNDLED_INTEGRATION_DIR)
+        target = TARGET_INTEGRATION_DIR / relative
+        if not target.exists() or _file_digest(source) != _file_digest(target):
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(source, target)
+            changed = True
+    if changed:
+        log("Installed or updated Ciaowarm MQTT integration in "
+            f"{TARGET_INTEGRATION_DIR}; restart Home Assistant to load it")
+    else:
+        log(f"Ciaowarm MQTT integration is up to date in {TARGET_INTEGRATION_DIR}")
+    return changed
+
+
+def read_default_route() -> tuple[str, str]:
+    try:
+        with open("/proc/net/route", "r", encoding="ascii") as f:
+            lines = f.read().splitlines()[1:]
+    except OSError:
+        return "", ""
+    best: tuple[int, str, str] | None = None
+    for line in lines:
+        cols = line.split()
+        if len(cols) < 8 or cols[1] != "00000000":
+            continue
+        try:
+            metric = int(cols[6])
+        except ValueError:
+            metric = 0
+        gateway_hex = cols[2]
+        router_ip = ""
+        if gateway_hex and gateway_hex != "00000000":
+            try:
+                router_ip = socket.inet_ntoa(struct.pack("<I", int(gateway_hex, 16)))
+            except (ValueError, OSError):
+                router_ip = ""
+        if best is None or metric < best[0]:
+            best = (metric, cols[0], router_ip)
+    if best is None:
+        return "", ""
+    return best[1], best[2]
+
+
+def get_iface_mac(iface: str) -> str:
+    with open(f"/sys/class/net/{iface}/address", "r", encoding="ascii") as f:
+        return f.read().strip().lower()
+
+
+def mac_bytes(mac: str) -> bytes:
+    return bytes(int(part, 16) for part in mac.split(":"))
+
+
+def detect_local_ip(router_ip: str, iface: str) -> str:
+    targets = []
+    if router_ip:
+        targets.append((router_ip, 80))
+    targets.extend([("223.5.5.5", 53), ("8.8.8.8", 80)])
+    for target in targets:
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            sock.settimeout(1)
+            sock.connect(target)
+            ip = sock.getsockname()[0]
+            if ip and not ip.startswith("127.") and not ip.startswith("169.254."):
+                return ip
+        except OSError:
+            continue
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+    result = run(["ip", "-4", "-o", "addr", "show", "dev", iface])
+    match = re.search(r"inet\s+(\d+\.\d+\.\d+\.\d+)/", result.stdout)
+    return match.group(1) if match else ""
+
+
+def arp_packet(op: int, src_mac: bytes, src_ip: str, dst_mac: bytes, dst_ip: str) -> bytes:
+    eth = dst_mac + src_mac + struct.pack("!H", 0x0806)
+    arp = struct.pack(
+        "!HHBBH6s4s6s4s",
+        1, 0x0800, 6, 4, op,
+        src_mac, socket.inet_aton(src_ip),
+        dst_mac, socket.inet_aton(dst_ip),
+    )
+    return eth + arp + b"\x00" * 18
+
+
+def get_mac_from_neigh(ip: str) -> str | None:
+    result = run(["ip", "neigh", "show", ip])
+    match = re.search(r"lladdr\s+([0-9a-fA-F:]{17})", result.stdout)
+    return match.group(1).lower() if match else None
+
+
+def resolve_mac(ip: str, iface: str, own_mac: str, source_ip: str,
+                arp_sock: socket.socket | None) -> str | None:
+    mac = get_mac_from_neigh(ip)
+    if mac:
+        return mac
+    run(["ping", "-c", "1", "-W", "1", "-I", iface, ip])
+    mac = get_mac_from_neigh(ip)
+    if mac:
+        return mac
+    if arp_sock is not None and source_ip:
+        try:
+            request = arp_packet(
+                1, mac_bytes(own_mac), source_ip, b"\xff" * 6, ip)
+            arp_sock.send(request)
+        except OSError:
+            pass
+        time.sleep(0.5)
+        return get_mac_from_neigh(ip)
+    return None
+
+
+def write_sysctl(path: str, value: str):
+    try:
+        with open(path, "w", encoding="ascii") as f:
+            f.write(value)
+    except OSError as err:
+        log(f"Warning: could not write {path}: {err}")
+
+
+def read_ip_forward() -> str:
+    try:
+        with open("/proc/sys/net/ipv4/ip_forward", "r", encoding="ascii") as f:
+            return f.read().strip()
+    except OSError:
+        return "1"
+
+
+def check_port(host: str, port: int, timeout: float = 1.0) -> bool:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(timeout)
+    try:
+        sock.connect((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        try:
+            sock.close()
+        except OSError:
+            pass
+
+
+def _http_get(ip: str, path: str, timeout: float = 0.4) -> str:
+    """Fetch a small HTTP response from a LAN host."""
+    sock = socket.create_connection((ip, 80), timeout=timeout)
+    try:
+        sock.settimeout(timeout)
+        request = (
+            f"GET {path} HTTP/1.0\r\nHost: {ip}\r\nConnection: close\r\n\r\n"
+        )
+        sock.sendall(request.encode("ascii"))
+        chunks = []
+        total = 0
+        while total < 4096:
+            try:
+                chunk = sock.recv(1024)
+            except (TimeoutError, OSError):
+                break
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        return b"".join(chunks).decode("utf-8", "ignore")
+    finally:
+        sock.close()
+
+
+def _is_xiaowo_gateway(ip: str) -> bool:
+    """Detect the Xiaowo gateway debug web server on port 80."""
+    try:
+        heap_response = _http_get(ip, "/sys_info/free_heap")
+        if not heap_response:
+            return False
+        body = heap_response.split("\r\n\r\n", 1)[-1]
+        if not any(line.strip().isdigit() for line in body.splitlines()):
+            return False
+        page = _http_get(ip, "/")
+        return (
+            "ConnectSlave" in page
+            or "btn_erase_spiflash" in page
+            or "sys_info/free_heap" in page
+        )
+    except OSError:
+        return False
+
+
+def discover_gateway(ha_ip: str) -> str | None:
+    """Scan the local /24 for the Xiaowo gateway debug page."""
+    if "." not in ha_ip:
+        return None
+    prefix = ha_ip.rsplit(".", 1)[0]
+    hosts = [f"{prefix}.{index}" for index in range(1, 255)]
+    hosts = [host for host in hosts if host != ha_ip]
+    with ThreadPoolExecutor(max_workers=64) as pool:
+        results = list(pool.map(_is_xiaowo_gateway, hosts))
+    found = [host for host, matched in zip(hosts, results) if matched]
+    if not found:
+        return None
+    if len(found) > 1:
+        log(f"Multiple Xiaowo gateways found: {', '.join(found)}; using {found[0]}")
+    return found[0]
+
+
+def read_integration_options() -> dict:
+    """Read Ciaowarm MQTT options from HA storage when available."""
+    try:
+        with open(CONFIG_ENTRIES_PATH, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    entries = data.get("data", {}).get("entries", [])
+    if not isinstance(entries, list):
+        return {}
+    for entry in entries:
+        if isinstance(entry, dict) and entry.get("domain") == "ciaowarm_mqtt":
+            options = entry.get("options")
+            return options if isinstance(options, dict) else {}
+    return {}
+
+
+class AddonRedirect:
+    def __init__(self, options: dict):
+        self.options = options
+        default_iface, default_router_ip = read_default_route()
+        self.iface = str(options.get("iface") or default_iface or "").strip()
+        self.router_ip = str(options.get("router_ip") or default_router_ip or "").strip()
+        if not self.iface:
+            raise SystemExit("Cannot detect network interface; set the iface add-on option")
+        if not self.router_ip:
+            raise SystemExit("Cannot detect main router IP; set the router_ip add-on option")
+        self.own_mac = get_iface_mac(self.iface)
+        integration_options = read_integration_options()
+        self.ha_ip = str(
+            options.get("ha_ip")
+            or integration_options.get("local_host")
+            or ""
+        ).strip()
+        if not self.ha_ip:
+            self.ha_ip = detect_local_ip(self.router_ip, self.iface)
+        if not self.ha_ip:
+            raise SystemExit("Cannot detect Home Assistant IP; set the ha_ip add-on option")
+        self.gateway_ip = str(options.get("gateway_ip") or "").strip()
+        self.http_port = int(
+            integration_options.get("local_http_port")
+            or options.get("http_port")
+            or 8080
+        )
+        self.mqtt_port = int(
+            integration_options.get("local_mqtt_port")
+            or options.get("mqtt_port")
+            or 18830
+        )
+        log(f"Using local ports HTTP {self.http_port}, MQTT {self.mqtt_port}")
+        self.arp_sock: socket.socket | None = None
+        try:
+            self.arp_sock = socket.socket(
+                socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0806))
+            self.arp_sock.bind((self.iface, 0))
+        except OSError as err:
+            raise SystemExit(f"Cannot open ARP socket on {self.iface}: {err}")
+        self.own_mac_bytes = mac_bytes(self.own_mac)
+        self.gateway_mac = str(options.get("gateway_mac") or "").strip().lower() or None
+        self.gateway_mac_bytes = b""
+        self.router_mac = resolve_mac(
+            self.router_ip, self.iface, self.own_mac, self.ha_ip, self.arp_sock)
+        if not self.router_mac:
+            raise SystemExit(
+                f"Cannot resolve MAC for main router {self.router_ip}; check router_ip/iface")
+        self.router_mac_bytes = mac_bytes(self.router_mac)
+        self.dnat_enabled = False
+        self.original_ip_forward = read_ip_forward()
+        self.stop = False
+
+    def ensure_gateway(self) -> bool:
+        """Resolve the gateway IP/MAC, scanning the LAN when no IP is configured."""
+        if not self.gateway_ip:
+            self.gateway_ip = discover_gateway(self.ha_ip) or ""
+            if not self.gateway_ip:
+                return False
+            log(f"Detected Xiaowo gateway at {self.gateway_ip}")
+        if not self.gateway_mac:
+            self.gateway_mac = resolve_mac(
+                self.gateway_ip, self.iface, self.own_mac, self.ha_ip, self.arp_sock)
+        if not self.gateway_mac:
+            log(f"Cannot resolve MAC for gateway {self.gateway_ip}; retrying")
+            return False
+        self.gateway_mac_bytes = mac_bytes(self.gateway_mac)
+        return True
+
+    # ----- Network configuration -----------------------------------------
+
+    def setup_routing(self):
+        write_sysctl("/proc/sys/net/ipv4/ip_forward", "1")
+        if not iptables_ok("-t", "nat", "-L", POST_CHAIN):
+            iptables("-t", "nat", "-N", POST_CHAIN)
+        iptables("-t", "nat", "-F", POST_CHAIN)
+        iptables("-t", "nat", "-A", POST_CHAIN, "-j", "MASQUERADE")
+        if not iptables_ok("-t", "nat", "-C", "POSTROUTING", "-s", self.gateway_ip,
+                           "-o", self.iface, "-j", POST_CHAIN):
+            iptables("-t", "nat", "-I", "POSTROUTING", "-s", self.gateway_ip,
+                     "-o", self.iface, "-j", POST_CHAIN)
+
+        if not iptables_ok("-t", "nat", "-L", NAT_CHAIN):
+            iptables("-t", "nat", "-N", NAT_CHAIN)
+        iptables("-t", "nat", "-F", NAT_CHAIN)
+        if not iptables_ok("-t", "nat", "-C", "PREROUTING", "-s", self.gateway_ip,
+                           "-j", NAT_CHAIN):
+            iptables("-t", "nat", "-I", "PREROUTING", "-s", self.gateway_ip,
+                     "-j", NAT_CHAIN)
+
+    def _set_stale_connection_reset(self, enabled: bool):
+        """Reset existing gateway 80/1883 flows that bypassed DNAT so it reconnects locally."""
+        for dport in ("1883", "80"):
+            rule = ["-s", self.gateway_ip, "-p", "tcp", "--dport", dport,
+                    "!", "-d", self.ha_ip, "-j", "REJECT", "--reject-with", "tcp-reset"]
+            if enabled:
+                if not iptables_ok("-C", "FORWARD", *rule):
+                    iptables("-I", "FORWARD", "1", *rule)
+            else:
+                if iptables_ok("-C", "FORWARD", *rule):
+                    iptables("-D", "FORWARD", *rule)
+
+    def set_dnat(self, enabled: bool):
+        if enabled == self.dnat_enabled:
+            return
+        iptables("-t", "nat", "-F", NAT_CHAIN)
+        if enabled:
+            iptables("-t", "nat", "-A", NAT_CHAIN, "-p", "tcp", "--dport", "80",
+                     "-j", "DNAT", "--to-destination", f"{self.ha_ip}:{self.http_port}")
+            iptables("-t", "nat", "-A", NAT_CHAIN, "-p", "tcp", "--dport", "1883",
+                     "-j", "DNAT", "--to-destination", f"{self.ha_ip}:{self.mqtt_port}")
+            self._set_stale_connection_reset(True)
+            log(f"Local redirect enabled: {self.gateway_ip}:80 -> {self.ha_ip}:{self.http_port}, "
+                f"1883 -> {self.ha_ip}:{self.mqtt_port}")
+        else:
+            self._set_stale_connection_reset(False)
+            log("HA local ports unavailable; redirect removed, gateway falls back to cloud")
+        self.dnat_enabled = enabled
+
+    def cleanup_routing(self):
+        try:
+            self.set_dnat(False)
+        except Exception:
+            pass
+        try:
+            self._set_stale_connection_reset(False)
+        except Exception:
+            pass
+        for chain, table, parent in ((NAT_CHAIN, "nat", "PREROUTING"),
+                                     (POST_CHAIN, "nat", "POSTROUTING")):
+            try:
+                iptables("-t", table, "-D", parent, "-s", self.gateway_ip, "-j", chain)
+            except Exception:
+                pass
+            try:
+                iptables("-t", table, "-D", parent, "-s", self.gateway_ip,
+                         "-o", self.iface, "-j", chain)
+            except Exception:
+                pass
+            try:
+                iptables("-t", table, "-F", chain)
+                iptables("-t", table, "-X", chain)
+            except Exception:
+                pass
+        write_sysctl("/proc/sys/net/ipv4/ip_forward", self.original_ip_forward)
+
+    # ----- ARP steering and restore --------------------------------------
+
+    def send_arp(self, src_mac: bytes, dst_mac: bytes, src_ip: str, dst_ip: str):
+        if self.arp_sock is None:
+            return
+        reply = arp_packet(2, src_mac, src_ip, dst_mac, dst_ip)
+        request = arp_packet(1, src_mac, src_ip, dst_mac, dst_ip)
+        try:
+            self.arp_sock.send(reply)
+            self.arp_sock.send(request)
+        except OSError:
+            pass
+
+    def poison_gateway(self):
+        self.send_arp(self.own_mac_bytes, self.gateway_mac_bytes,
+                      self.router_ip, self.gateway_ip)
+
+    def restore_gateway(self):
+        for _ in range(8):
+            self.send_arp(self.router_mac_bytes, self.gateway_mac_bytes,
+                          self.router_ip, self.gateway_ip)
+            time.sleep(0.15)
+        for _ in range(3):
+            self.send_arp(self.own_mac_bytes, b"\xff" * 6, self.router_ip, self.router_ip)
+            time.sleep(0.1)
+
+    # ----- Main loop -----------------------------------------------------
+
+    def ha_ready(self) -> bool:
+        return (check_port(self.ha_ip, self.http_port)
+                and check_port(self.ha_ip, self.mqtt_port))
+
+    def handle_signal(self, _signum, _frame):
+        self.stop = True
+
+    def run(self):
+        signal.signal(signal.SIGINT, self.handle_signal)
+        signal.signal(signal.SIGTERM, self.handle_signal)
+        if not iptables_ok("-t", "nat", "-L"):
+            raise SystemExit("iptables is unavailable; full_access is required for this add-on")
+        next_scan = 0.0
+        while not self.stop and not self.ensure_gateway():
+            now = time.monotonic()
+            if now >= next_scan:
+                if self.gateway_ip:
+                    log(f"Waiting for Xiaowo gateway {self.gateway_ip} to appear on the LAN")
+                else:
+                    log("Scanning LAN for a Xiaowo gateway...")
+                next_scan = now + 10
+            time.sleep(1)
+        if self.stop:
+            return 0
+        self.setup_routing()
+        steered = False
+        unhealthy_checks = 0
+        last_check = 0.0
+        next_wait_log = 0.0
+        try:
+            while not self.stop:
+                now = time.monotonic()
+                if not steered:
+                    if not self.ha_ready():
+                        if now >= next_wait_log:
+                            log(f"Waiting for HA local ports {self.ha_ip}:{self.http_port}/"
+                                f"{self.mqtt_port}; start or reload the Ciaowarm MQTT integration")
+                            next_wait_log = now + 15
+                        time.sleep(2)
+                        continue
+                    self.set_dnat(True)
+                    steered = True
+                    unhealthy_checks = 0
+                    log(f"Redirecting gateway {self.gateway_ip} ({self.gateway_mac}) -> "
+                        f"{self.ha_ip}; main router {self.router_ip} ({self.router_mac})")
+                self.poison_gateway()
+                if now - last_check >= 2.0:
+                    last_check = now
+                    if self.ha_ready():
+                        unhealthy_checks = 0
+                        self.set_dnat(True)
+                    else:
+                        unhealthy_checks += 1
+                        if unhealthy_checks >= 3:
+                            self.set_dnat(False)
+                time.sleep(0.8)
+        finally:
+            log("Restoring gateway ARP and iptables rules...")
+            try:
+                if steered:
+                    self.restore_gateway()
+            finally:
+                self.cleanup_routing()
+                if self.arp_sock is not None:
+                    try:
+                        self.arp_sock.close()
+                    except OSError:
+                        pass
+            log("Restored")
+        return 0
+
+
+def main():
+    sync_integration()
+    options = load_options()
+    try:
+        return AddonRedirect(options).run()
+    except KeyboardInterrupt:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

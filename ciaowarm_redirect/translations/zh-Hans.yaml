@@ -1,0 +1,22 @@
+configuration:
+  gateway_ip:
+    name: 小沃网关 IP
+    description: 可选，留空自动扫描局域网内的小沃网关。
+  gateway_mac:
+    name: 小沃网关 MAC
+    description: 可选，留空则根据网关 IP 自动解析。
+  ha_ip:
+    name: Home Assistant IP
+    description: 可选，留空则自动探测。
+  router_ip:
+    name: 主路由器 IP
+    description: 可选，留空则使用默认网关。
+  iface:
+    name: 网络接口
+    description: 可选，留空则使用默认路由所在接口。
+  http_port:
+    name: 本地 HTTP 端口
+    description: 可选，默认自动读取 Ciaowarm MQTT 集成配置。
+  mqtt_port:
+    name: 本地 MQTT 端口
+    description: 可选，默认自动读取 Ciaowarm MQTT 集成配置。

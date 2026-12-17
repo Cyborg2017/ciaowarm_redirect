@@ -1,0 +1,34 @@
+name: Ciaowarm Local Redirect
+version: "1.0.1"
+slug: ciaowarm_redirect
+description: Redirect Xiaowo gateway HTTP/MQTT traffic to the Ciaowarm MQTT integration.
+url: https://github.com/Cyborg2017/ciaowarm_redirect
+arch:
+  - aarch64
+  - amd64
+  - armhf
+  - armv7
+  - i386
+init: false
+startup: application
+boot: auto
+host_network: true
+full_access: true
+map:
+  - config:rw
+options:
+  gateway_ip: ""
+  gateway_mac: ""
+  ha_ip: ""
+  router_ip: ""
+  iface: ""
+  http_port: 8080
+  mqtt_port: 18830
+schema:
+  gateway_ip: str
+  gateway_mac: str
+  ha_ip: str
+  router_ip: str
+  iface: str
+  http_port: port
+  mqtt_port: port

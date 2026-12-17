@@ -1,0 +1,143 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "添加 Ciaowarm MQTT",
+        "description": "输入小沃账号信息并选择本地代理工作模式。",
+        "data": {
+          "phone": "手机号码",
+          "key": "授权码",
+          "local_mode": "本地工作模式"
+        },
+        "data_description": {
+          "phone": "小沃 App 登录手机号",
+          "key": "小沃云端接口授权码",
+          "local_mode": "纯本地模式不依赖云端运行；本地优先+云端兜底保留 App 同步；纯云端模式完全使用原云端链路"
+        }
+      }
+    },
+    "error": {
+      "request_failed": "请求失败，请检查网络后重试",
+      "cloud_rejected": "云端账号校验失败，请检查手机号或授权码",
+      "already_configured": "该账号已经配置"
+    },
+    "abort": {
+      "already_configured": "该账号已经配置"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Ciaowarm MQTT 选项",
+        "description": "配置本地代理工作模式、端口和 HA 局域网地址。",
+        "data": {
+          "local_mode": "工作模式",
+          "local_mqtt_port": "本地 MQTT 端口",
+          "local_http_port": "本地 HTTP 引导端口",
+          "local_host": "HA 局域网地址",
+          "local_product_key": "产品密钥（兜底）"
+        },
+        "data_description": {
+          "local_mode": "纯本地模式：仅本地控制；本地优先+云端兜底：本地优先并同步 App；纯云端模式：关闭本地代理",
+          "local_mqtt_port": "网关 MQTT 重定向到 HA 的端口，默认 18830，需与路由器脚本一致",
+          "local_http_port": "网关 HTTP 引导与本地状态页端口，默认 8080",
+          "local_host": "网关连接本地代理使用的 HA 局域网 IP，默认自动探测并填入；留空也会自动获取",
+          "local_product_key": "缓存缺少 MQTT 信息时用于拼云端 Broker 地址，可留空"
+        }
+      }
+    }
+  },
+  "text": {
+    "mode.local_only": "纯本地模式",
+    "mode.local_first": "本地优先+云端兜底",
+    "mode.cloud_only": "纯云端模式",
+    "preset.away": "离家",
+    "preset.home": "居家",
+    "preset.sleep": "睡眠",
+    "state.online": "在线",
+    "state.offline": "离线",
+    "state.waiting": "等待网关连接",
+    "state.flame_on": "有火",
+    "state.flame_off": "无火",
+    "state.connected": "已连接",
+    "state.disconnected": "未连接",
+    "state.disabled": "已关闭",
+    "state.off": "关闭",
+    "state.on": "开启",
+    "device.gateway_name": "小沃网关 {gateway_id}",
+    "entity.climate.name": "温控器",
+    "entity.climate.default_name": "小沃温控器",
+    "entity.sensor.thermostat_gateway_id": "网关ID",
+    "entity.sensor.thermostat_id": "温控器ID",
+    "entity.sensor.room_temp": "室内温度",
+    "entity.sensor.room_temp_correct": "修正后室内温度",
+    "entity.sensor.thermostat_online": "温控器在线状态",
+    "entity.sensor.thermostat_name": "温控器名称",
+    "entity.sensor.ext_boiler_online": "网关在线状态",
+    "entity.sensor.ext_ch_water_temp": "采暖水实际温度",
+    "entity.sensor.ext_dhw_water_temp": "卫浴水实际温度",
+    "entity.sensor.ext_flame": "火焰状态",
+    "entity.sensor.ext_error_code": "故障码",
+    "entity.sensor.connection_mode": "当前连接模式",
+    "entity.sensor.local_connected": "本地 MQTT 连接",
+    "entity.sensor.cloud_sync": "云端同步状态",
+    "entity.sensor.wifi_signal": "网关 WiFi 信号强度",
+    "entity.switch.ext_auto_ctrl": "自动控制",
+    "entity.switch.ch_enable": "采暖允许",
+    "entity.switch.dhw_enable": "卫浴允许",
+    "entity.number.trg_temp_leave": "离家模式目标温度",
+    "entity.number.trg_temp_home": "居家模式目标温度",
+    "entity.number.trg_temp_sleep": "睡眠模式目标温度",
+    "entity.water_heater.life": "生活热水",
+    "entity.water_heater.heating": "采暖热水",
+    "logbook.mode_changed": "模式由「{old}」切换为「{new}」",
+    "error.unknown": "未知错误",
+    "error.local_offline_no_fallback": "本地 MQTT 未连接，当前为纯本地模式，无法回退云端",
+    "error.command_network": "设备指令发送失败，请检查网络后重试",
+    "error.command_failed": "指令下发失败：{message}",
+    "direction.local_to_cloud": "系统",
+    "direction.cloud_broker": "云端 MQTT",
+    "direction.cloud_to_gateway": "云端 → 网关",
+    "direction.gateway_to_local": "网关 → 本地",
+    "direction.ha_to_gateway": "HA → 网关",
+    "system.cloud_connected": "网关 {gateway_id} 已连接云端 Broker",
+    "dashboard.title": "小沃本地代理状态",
+    "dashboard.local_mqtt": "本地 MQTT",
+    "dashboard.started": "已启动",
+    "dashboard.disabled": "已禁用",
+    "dashboard.offline_mode": "离线模式",
+    "dashboard.local_address": "本地地址",
+    "dashboard.unknown": "未知",
+    "dashboard.mqtt_port": "MQTT 端口",
+    "dashboard.cloud_sync": "云端同步",
+    "dashboard.on": "开启",
+    "dashboard.off": "已关闭",
+    "dashboard.uptime": "运行时长",
+    "dashboard.minutes": "分",
+    "dashboard.seconds": "秒",
+    "dashboard.counters": "消息计数",
+    "dashboard.counter_reports": "上报",
+    "dashboard.counter_cloud_commands": "云端指令",
+    "dashboard.counter_local_commands": "本地指令",
+    "dashboard.gateway": "网关",
+    "dashboard.local_state": "本地",
+    "dashboard.cloud_state": "云端",
+    "dashboard.connected": "在线",
+    "dashboard.not_connected": "未连",
+    "dashboard.last_update": "最后上报",
+    "dashboard.seconds_ago": "秒前",
+    "dashboard.wifi": "WiFi",
+    "dashboard.connect_disconnect": "连接/断开次数",
+    "dashboard.no_gateways": "暂无网关记录",
+    "dashboard.messages_title": "MQTT 消息记录（最近 120 条）",
+    "dashboard.col_time": "时间",
+    "dashboard.col_direction": "方向",
+    "dashboard.col_topic": "主题",
+    "dashboard.col_payload": "内容",
+    "dashboard.loading": "加载中...",
+    "dashboard.no_messages": "暂无消息",
+    "dashboard.last_refresh": "最后刷新：",
+    "dashboard.auto_refresh": "（每 3 秒自动刷新）",
+    "dashboard.refresh_failed": "刷新失败："
+  }
+}

@@ -1,0 +1,22 @@
+configuration:
+  gateway_ip:
+    name: Xiaowo gateway IP
+    description: Optional. Leave empty to scan the LAN for the Xiaowo gateway automatically.
+  gateway_mac:
+    name: Xiaowo gateway MAC
+    description: Optional. Leave empty to resolve automatically from the gateway IP.
+  ha_ip:
+    name: Home Assistant IP
+    description: Optional. Leave empty to detect automatically.
+  router_ip:
+    name: Main router IP
+    description: Optional. Leave empty to use the default gateway.
+  iface:
+    name: Network interface
+    description: Optional. Leave empty to use the interface of the default route.
+  http_port:
+    name: Local HTTP port
+    description: Optional. Defaults to the port configured in the Ciaowarm MQTT integration.
+  mqtt_port:
+    name: Local MQTT port
+    description: Optional. Defaults to the port configured in the Ciaowarm MQTT integration.
