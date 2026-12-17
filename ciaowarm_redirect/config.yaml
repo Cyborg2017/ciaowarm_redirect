@@ -1,5 +1,5 @@
 name: Ciaowarm Local Redirect
-version: "1.0.6"
+version: "1.0.7"
 slug: ciaowarm_redirect
 description: Redirect Xiaowo gateway HTTP/MQTT traffic to the Ciaowarm MQTT integration.
 url: https://github.com/Cyborg2017/ciaowarm_redirect

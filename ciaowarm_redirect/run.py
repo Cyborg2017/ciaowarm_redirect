@@ -358,6 +358,7 @@ class AddonRedirect:
         self.dnat_enabled = False
         self.original_ip_forward = read_ip_forward()
         self.arp_error_logged = False
+        self.last_gateway_reboot = 0.0
         self.stop = False
 
     def ensure_gateway(self) -> bool:
@@ -441,7 +442,6 @@ class AddonRedirect:
                         "!", "-d", self.ha_ip, *target]
                 while iptables_ok("-C", "FORWARD", *rule):
                     iptables_ok("-D", "FORWARD", *rule)
-        self._nft_reset_table(False)
 
     def _set_stale_connection_reset(self, enabled: bool):
         """Reset existing gateway 80/1883 flows that bypassed DNAT so it reconnects locally."""
@@ -459,15 +459,35 @@ class AddonRedirect:
         if reject_ok:
             return
         self._clear_stale_reset_rules()
-        if self._nft_reset_table(True):
-            log("Existing gateway connections will be reset via nftables")
-            return
-        log("nftables reject unavailable; using DROP for stale gateway flows")
+        log("iptables REJECT unavailable; blocking stale flows and restarting gateway")
         for dport in ("1883", "80"):
             rule = ["-s", self.gateway_ip, "-p", "tcp", "--dport", dport,
                     "!", "-d", self.ha_ip, "-j", "DROP"]
             if not iptables_ok("-C", "FORWARD", *rule):
                 iptables("-I", "FORWARD", "1", *rule)
+        self._request_gateway_reboot()
+
+    def _request_gateway_reboot(self):
+        """Ask the gateway debug web server to reboot so it reconnects through DNAT."""
+        now = time.monotonic()
+        if now - self.last_gateway_reboot < 120:
+            return
+        self.last_gateway_reboot = now
+        request = (
+            f"POST /sys_reset HTTP/1.0\r\nHost: {self.gateway_ip}\r\n"
+            "Content-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+        try:
+            sock = socket.create_connection((self.gateway_ip, 80), timeout=2)
+            try:
+                sock.settimeout(2)
+                sock.sendall(request.encode("ascii"))
+                sock.recv(128)
+            finally:
+                sock.close()
+            log("Requested gateway soft reboot to force immediate reconnect")
+        except OSError as err:
+            log(f"Gateway soft reboot request failed: {err}")
 
     def set_dnat(self, enabled: bool):
         if enabled == self.dnat_enabled:
