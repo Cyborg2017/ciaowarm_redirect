@@ -397,17 +397,77 @@ class AddonRedirect:
             iptables("-t", "nat", "-I", "PREROUTING", "-s", self.gateway_ip,
                      "-j", NAT_CHAIN)
 
+    def _nft_reset_table(self, enabled: bool) -> bool:
+        """Add/remove an nftables forward chain that resets stale gateway TCP flows."""
+        if enabled:
+            script = (
+                "table ip cw_local_reset {\n"
+                "  chain forward {\n"
+                "    type filter hook forward priority -150; policy accept;\n"
+                f"    ip saddr {self.gateway_ip} tcp dport 1883 ip daddr != {self.ha_ip} "
+                "reject with tcp reset\n"
+                f"    ip saddr {self.gateway_ip} tcp dport 80 ip daddr != {self.ha_ip} "
+                "reject with tcp reset\n"
+                "  }\n"
+                "}\n"
+            )
+            run(["nft", "delete", "table", "ip", "cw_local_reset"])
+            try:
+                result = subprocess.run(
+                    ["nft", "-f", "-"],
+                    input=script,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=5,
+                )
+            except (OSError, subprocess.TimeoutExpired) as err:
+                log(f"nft reset rule failed: {err}")
+                return False
+            if result.returncode != 0:
+                error = (result.stderr or result.stdout).strip().replace("\n", " ")[:300]
+                log(f"nft reset rule failed ({result.returncode}): {error}")
+                run(["nft", "delete", "table", "ip", "cw_local_reset"])
+                return False
+            return True
+        run(["nft", "delete", "table", "ip", "cw_local_reset"])
+        return True
+
+    def _clear_stale_reset_rules(self):
+        for dport in ("1883", "80"):
+            for target in (["-j", "REJECT", "--reject-with", "tcp-reset"],
+                           ["-j", "DROP"]):
+                rule = ["-s", self.gateway_ip, "-p", "tcp", "--dport", dport,
+                        "!", "-d", self.ha_ip, *target]
+                while iptables_ok("-C", "FORWARD", *rule):
+                    iptables_ok("-D", "FORWARD", *rule)
+        self._nft_reset_table(False)
+
     def _set_stale_connection_reset(self, enabled: bool):
         """Reset existing gateway 80/1883 flows that bypassed DNAT so it reconnects locally."""
+        if not enabled:
+            self._clear_stale_reset_rules()
+            return
+        reject_ok = True
         for dport in ("1883", "80"):
             rule = ["-s", self.gateway_ip, "-p", "tcp", "--dport", dport,
                     "!", "-d", self.ha_ip, "-j", "REJECT", "--reject-with", "tcp-reset"]
-            if enabled:
-                if not iptables_ok("-C", "FORWARD", *rule):
-                    iptables("-I", "FORWARD", "1", *rule)
-            else:
-                if iptables_ok("-C", "FORWARD", *rule):
-                    iptables("-D", "FORWARD", *rule)
+            if not iptables_ok("-C", "FORWARD", *rule) and not iptables_ok(
+                    "-I", "FORWARD", "1", *rule):
+                reject_ok = False
+                break
+        if reject_ok:
+            return
+        self._clear_stale_reset_rules()
+        if self._nft_reset_table(True):
+            log("Existing gateway connections will be reset via nftables")
+            return
+        log("nftables reject unavailable; using DROP for stale gateway flows")
+        for dport in ("1883", "80"):
+            rule = ["-s", self.gateway_ip, "-p", "tcp", "--dport", dport,
+                    "!", "-d", self.ha_ip, "-j", "DROP"]
+            if not iptables_ok("-C", "FORWARD", *rule):
+                iptables("-I", "FORWARD", "1", *rule)
 
     def set_dnat(self, enabled: bool):
         if enabled == self.dnat_enabled:
