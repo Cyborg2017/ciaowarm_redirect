@@ -482,7 +482,6 @@ class AddonRedirect:
             try:
                 sock.settimeout(2)
                 sock.sendall(request.encode("ascii"))
-                sock.recv(128)
             finally:
                 sock.close()
             log("Requested gateway soft reboot to force immediate reconnect")
