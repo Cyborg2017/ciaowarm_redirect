@@ -359,11 +359,24 @@ class AddonRedirect:
         self.original_ip_forward = read_ip_forward()
         self.arp_error_logged = False
         self.last_gateway_reboot = 0.0
+        self.seen_gateway_flows: set[tuple] = set()
+        self.sniff_sock: socket.socket | None = None
+        try:
+            self.sniff_sock = socket.socket(
+                socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0003))
+            self.sniff_sock.bind((self.iface, 0))
+            self.sniff_sock.setblocking(False)
+        except OSError as err:
+            log(f"Packet monitor unavailable: {err}")
+            self.sniff_sock = None
+        self.next_diag_log = 0.0
         self.stop = False
 
-    def ensure_gateway(self) -> bool:
-        """Resolve the gateway IP/MAC, scanning the LAN when no IP is configured."""
+    def ensure_gateway(self, allow_scan: bool = True) -> bool:
+        """Resolve the gateway IP/MAC, scanning the LAN only when allowed."""
         if not self.gateway_ip:
+            if not allow_scan:
+                return False
             self.gateway_ip = discover_gateway(self.ha_ip) or ""
             if not self.gateway_ip:
                 return False
@@ -372,7 +385,6 @@ class AddonRedirect:
             self.gateway_mac = resolve_mac(
                 self.gateway_ip, self.iface, self.own_mac, self.ha_ip, self.arp_sock)
         if not self.gateway_mac:
-            log(f"Cannot resolve MAC for gateway {self.gateway_ip}; retrying")
             return False
         self.gateway_mac_bytes = mac_bytes(self.gateway_mac)
         return True
@@ -381,6 +393,9 @@ class AddonRedirect:
 
     def setup_routing(self):
         write_sysctl("/proc/sys/net/ipv4/ip_forward", "1")
+        if read_ip_forward() != "1":
+            log("Warning: ip_forward is disabled and cannot be enabled from the add-on; "
+                "forwarded gateway traffic will be dropped")
         if not iptables_ok("-t", "nat", "-L", POST_CHAIN):
             iptables("-t", "nat", "-N", POST_CHAIN)
         iptables("-t", "nat", "-F", POST_CHAIN)
@@ -398,41 +413,23 @@ class AddonRedirect:
             iptables("-t", "nat", "-I", "PREROUTING", "-s", self.gateway_ip,
                      "-j", NAT_CHAIN)
 
-    def _nft_reset_table(self, enabled: bool) -> bool:
-        """Add/remove an nftables forward chain that resets stale gateway TCP flows."""
-        if enabled:
-            script = (
-                "table ip cw_local_reset {\n"
-                "  chain forward {\n"
-                "    type filter hook forward priority -150; policy accept;\n"
-                f"    ip saddr {self.gateway_ip} tcp dport 1883 ip daddr != {self.ha_ip} "
-                "reject with tcp reset\n"
-                f"    ip saddr {self.gateway_ip} tcp dport 80 ip daddr != {self.ha_ip} "
-                "reject with tcp reset\n"
-                "  }\n"
-                "}\n"
-            )
-            run(["nft", "delete", "table", "ip", "cw_local_reset"])
-            try:
-                result = subprocess.run(
-                    ["nft", "-f", "-"],
-                    input=script,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    timeout=5,
-                )
-            except (OSError, subprocess.TimeoutExpired) as err:
-                log(f"nft reset rule failed: {err}")
-                return False
-            if result.returncode != 0:
-                error = (result.stderr or result.stdout).strip().replace("\n", " ")[:300]
-                log(f"nft reset rule failed ({result.returncode}): {error}")
-                run(["nft", "delete", "table", "ip", "cw_local_reset"])
-                return False
-            return True
-        run(["nft", "delete", "table", "ip", "cw_local_reset"])
-        return True
+    def _flush_gateway_conntrack(self):
+        """Delete the gateway's conntrack entries so its flows hit the DNAT rules.
+
+        NAT rules only apply to NEW connections. The gateway's pre-existing cloud
+        connection keeps an ESTABLISHED conntrack entry that bypasses DNAT
+        forever, and DROPed retransmits with the same 4-tuple never recover.
+        Deleting the entries makes the next packet (old flow or reconnect SYN)
+        traverse PREROUTING again, so it gets DNATed to HA.
+        """
+        result = run(["conntrack", "-D", "-s", self.gateway_ip])
+        if result.returncode != 0:
+            error = (result.stderr or result.stdout).strip().replace("\n", " ")[:200]
+            log(f"conntrack flush failed ({result.returncode}): {error}")
+            return
+        message = " ".join(result.stdout.split())
+        if message:
+            log(f"Conntrack flush: {message}")
 
     def _clear_stale_reset_rules(self):
         for dport in ("1883", "80"):
@@ -452,10 +449,11 @@ class AddonRedirect:
         for dport in ("1883", "80"):
             rule = ["-s", self.gateway_ip, "-p", "tcp", "--dport", dport,
                     "!", "-d", self.ha_ip, "-j", "REJECT", "--reject-with", "tcp-reset"]
-            if not iptables_ok("-C", "FORWARD", *rule) and not iptables_ok(
-                    "-I", "FORWARD", "1", *rule):
-                reject_ok = False
-                break
+            if not iptables_ok("-C", "FORWARD", *rule):
+                result = iptables("-I", "FORWARD", "1", *rule)
+                if result.returncode != 0:
+                    reject_ok = False
+                    break
         if reject_ok:
             return
         self._clear_stale_reset_rules()
@@ -497,6 +495,7 @@ class AddonRedirect:
                      "-j", "DNAT", "--to-destination", f"{self.ha_ip}:{self.http_port}")
             iptables("-t", "nat", "-A", NAT_CHAIN, "-p", "tcp", "--dport", "1883",
                      "-j", "DNAT", "--to-destination", f"{self.ha_ip}:{self.mqtt_port}")
+            self._flush_gateway_conntrack()
             self._set_stale_connection_reset(True)
             log(f"Local redirect enabled: {self.gateway_ip}:80 -> {self.ha_ip}:{self.http_port}, "
                 f"1883 -> {self.ha_ip}:{self.mqtt_port}")
@@ -551,6 +550,41 @@ class AddonRedirect:
         self.send_arp(self.own_mac_bytes, self.gateway_mac_bytes,
                       self.router_ip, self.gateway_ip)
 
+    def log_gateway_packets(self):
+        """Log a sample of IPv4 flows originating from the gateway."""
+        if self.sniff_sock is None:
+            return
+        while True:
+            try:
+                frame = self.sniff_sock.recv(65535)
+            except (BlockingIOError, OSError):
+                break
+            if len(frame) < 34 or struct.unpack("!H", frame[12:14])[0] != 0x0800:
+                continue
+            ihl = (frame[14] & 0x0F) * 4
+            if ihl < 20 or len(frame) < 14 + ihl:
+                continue
+            src_ip = socket.inet_ntoa(frame[26:30])
+            if src_ip != self.gateway_ip:
+                continue
+            dst_ip = socket.inet_ntoa(frame[30:34])
+            proto = frame[23]
+            dport = None
+            if proto in (6, 17) and len(frame) >= 14 + ihl + 4:
+                dport = struct.unpack("!H", frame[14 + ihl + 2:14 + ihl + 4])[0]
+            key = (proto, dst_ip, dport)
+            if key not in self.seen_gateway_flows and len(self.seen_gateway_flows) < 30:
+                self.seen_gateway_flows.add(key)
+                proto_name = {6: "TCP", 17: "UDP", 1: "ICMP"}.get(proto, str(proto))
+                log(f"Gateway packet observed: {src_ip} -> {dst_ip}:{dport} ({proto_name})")
+
+    def log_nat_counters(self):
+        """Log NAT chain hits to verify whether redirected packets reach this host."""
+        result = run([IPTABLES_BIN, "-t", "nat", "-L", NAT_CHAIN, "-v", "-n"])
+        output = " | ".join(
+            line.strip() for line in result.stdout.splitlines() if "DNAT" in line)
+        log(f"NAT rule counters: {output or 'none'}")
+
     def restore_gateway(self):
         for _ in range(8):
             self.send_arp(self.router_mac_bytes, self.gateway_mac_bytes,
@@ -576,8 +610,11 @@ class AddonRedirect:
             raise SystemExit(
                 "iptables is unavailable; full_access and NET_ADMIN/NET_RAW privileges are required")
         next_scan = 0.0
-        while not self.stop and not self.ensure_gateway():
+        while not self.stop:
             now = time.monotonic()
+            allow_scan = bool(self.gateway_ip) or now >= next_scan
+            if self.ensure_gateway(allow_scan):
+                break
             if now >= next_scan:
                 if self.gateway_ip:
                     log(f"Waiting for Xiaowo gateway {self.gateway_ip} to appear on the LAN")
@@ -610,6 +647,10 @@ class AddonRedirect:
                     log(f"Redirecting gateway {self.gateway_ip} ({self.gateway_mac}) -> "
                         f"{self.ha_ip}; main router {self.router_ip} ({self.router_mac})")
                 self.poison_gateway()
+                self.log_gateway_packets()
+                if now >= self.next_diag_log:
+                    self.log_nat_counters()
+                    self.next_diag_log = now + 15
                 if now - last_check >= 2.0:
                     last_check = now
                     if self.ha_ready():
