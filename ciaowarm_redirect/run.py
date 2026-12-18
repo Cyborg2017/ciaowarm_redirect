@@ -152,6 +152,36 @@ def arp_packet(op: int, src_mac: bytes, src_ip: str, dst_mac: bytes, dst_ip: str
     return eth + arp + b"\x00" * 18
 
 
+PROBE_ICMP_ID = 0xC0DE
+
+
+def _ip_checksum(data: bytes) -> int:
+    if len(data) % 2:
+        data += b"\x00"
+    total = sum(struct.unpack(f"!{len(data) // 2}H", data))
+    while total >> 16:
+        total = (total & 0xFFFF) + (total >> 16)
+    return (~total) & 0xFFFF
+
+
+def build_icmp_probe(router_ip: str, gateway_ip: str, own_mac: bytes,
+                     gateway_mac: bytes, seq: int) -> bytes:
+    """Ethernet frame with an ICMP echo request spoofed from the router IP.
+
+    If the gateway's ARP entry for the router points at this host, its echo
+    reply is addressed to our MAC and shows up in the packet monitor.
+    """
+    icmp = struct.pack("!BBHHH", 8, 0, 0, PROBE_ICMP_ID, seq)
+    icmp = struct.pack("!BBHHH", 8, 0, _ip_checksum(icmp), PROBE_ICMP_ID, seq)
+    ip = struct.pack(
+        "!BBHHHBBH4s4s", 0x45, 0, 20 + len(icmp), seq, 0x4000, 64, 1, 0,
+        socket.inet_aton(router_ip), socket.inet_aton(gateway_ip))
+    ip = struct.pack(
+        "!BBHHHBBH4s4s", 0x45, 0, 20 + len(icmp), seq, 0x4000, 64, 1,
+        _ip_checksum(ip), socket.inet_aton(router_ip), socket.inet_aton(gateway_ip))
+    return gateway_mac + own_mac + struct.pack("!H", 0x0800) + ip + icmp
+
+
 def get_mac_from_neigh(ip: str) -> str | None:
     result = run(["ip", "neigh", "show", ip])
     match = re.search(r"lladdr\s+([0-9a-fA-F:]{17})", result.stdout)
@@ -370,6 +400,9 @@ class AddonRedirect:
             log(f"Packet monitor unavailable: {err}")
             self.sniff_sock = None
         self.next_diag_log = 0.0
+        self.next_probe = 0.0
+        self.probe_seq = 0
+        self.poison_verified = False
         self.stop = False
 
     def ensure_gateway(self, allow_scan: bool = True) -> bool:
@@ -513,17 +546,14 @@ class AddonRedirect:
             self._set_stale_connection_reset(False)
         except Exception:
             pass
-        for chain, table, parent in ((NAT_CHAIN, "nat", "PREROUTING"),
-                                     (POST_CHAIN, "nat", "POSTROUTING")):
-            try:
-                iptables("-t", table, "-D", parent, "-s", self.gateway_ip, "-j", chain)
-            except Exception:
-                pass
-            try:
-                iptables("-t", table, "-D", parent, "-s", self.gateway_ip,
-                         "-o", self.iface, "-j", chain)
-            except Exception:
-                pass
+        # PREROUTING jump has no -o (-o is invalid there); POSTROUTING jump was added with -o
+        for chain, table, parent, with_iface in ((NAT_CHAIN, "nat", "PREROUTING", False),
+                                                 (POST_CHAIN, "nat", "POSTROUTING", True)):
+            for use_iface in ((True, False) if with_iface else (False,)):
+                suffix = ["-o", self.iface] if use_iface else []
+                rule = ["-s", self.gateway_ip, *suffix, "-j", chain]
+                if iptables_ok("-t", table, "-C", parent, *rule):
+                    iptables("-t", table, "-D", parent, *rule)
             try:
                 iptables("-t", table, "-F", chain)
                 iptables("-t", table, "-X", chain)
@@ -550,6 +580,49 @@ class AddonRedirect:
         self.send_arp(self.own_mac_bytes, self.gateway_mac_bytes,
                       self.router_ip, self.gateway_ip)
 
+    def _send_poison_probe(self):
+        """Ping the gateway as the router IP to verify the poisoned ARP entry.
+
+        A reply seen by the packet monitor proves the gateway sends
+        router-IP traffic to this host; continued silence means the ARP
+        poisoning is not taking effect.
+        """
+        if self.arp_sock is None or not self.gateway_mac_bytes:
+            return
+        self.probe_seq = (self.probe_seq % 65535) + 1
+        frame = build_icmp_probe(self.router_ip, self.gateway_ip,
+                                 self.own_mac_bytes, self.gateway_mac_bytes,
+                                 self.probe_seq)
+        try:
+            self.arp_sock.send(frame)
+        except OSError:
+            return
+        if self.poison_verified or self.probe_seq % 6:
+            return
+        log("ARP poisoning not confirmed: the gateway is not sending router-IP traffic "
+            "to this host (router ARP protection or a different gateway default route?)")
+
+    def _handle_gateway_arp(self, frame: bytes):
+        """Answer the gateway's broadcast ARP requests for the router with our MAC."""
+        if len(frame) < 42:
+            return
+        op = struct.unpack("!H", frame[20:22])[0]
+        if op != 1:
+            return
+        spa = socket.inet_ntoa(frame[28:32])
+        if spa != self.gateway_ip:
+            return
+        tpa = socket.inet_ntoa(frame[38:42])
+        if tpa != self.router_ip:
+            return
+        key = ("arp-request",)
+        if key not in self.seen_gateway_flows:
+            self.seen_gateway_flows.add(key)
+            log(f"Gateway ARP request for main router {self.router_ip} observed; "
+                "answering with our MAC")
+        self.send_arp(self.own_mac_bytes, self.gateway_mac_bytes,
+                      self.router_ip, self.gateway_ip)
+
     def log_gateway_packets(self):
         """Log a sample of IPv4 flows originating from the gateway."""
         if self.sniff_sock is None:
@@ -559,7 +632,13 @@ class AddonRedirect:
                 frame = self.sniff_sock.recv(65535)
             except (BlockingIOError, OSError):
                 break
-            if len(frame) < 34 or struct.unpack("!H", frame[12:14])[0] != 0x0800:
+            if len(frame) < 14:
+                continue
+            ethertype = struct.unpack("!H", frame[12:14])[0]
+            if ethertype == 0x0806:
+                self._handle_gateway_arp(frame)
+                continue
+            if ethertype != 0x0800 or len(frame) < 34:
                 continue
             ihl = (frame[14] & 0x0F) * 4
             if ihl < 20 or len(frame) < 14 + ihl:
@@ -569,6 +648,13 @@ class AddonRedirect:
                 continue
             dst_ip = socket.inet_ntoa(frame[30:34])
             proto = frame[23]
+            if proto == 1 and len(frame) >= 14 + ihl + 8:
+                icmp_type = frame[14 + ihl]
+                icmp_id = struct.unpack("!H", frame[14 + ihl + 4:14 + ihl + 6])[0]
+                if icmp_type == 0 and icmp_id == PROBE_ICMP_ID and not self.poison_verified:
+                    self.poison_verified = True
+                    log("ARP poisoning verified: gateway routes router-IP traffic "
+                        "to this host")
             dport = None
             if proto in (6, 17) and len(frame) >= 14 + ihl + 4:
                 dport = struct.unpack("!H", frame[14 + ihl + 2:14 + ihl + 4])[0]
@@ -647,6 +733,9 @@ class AddonRedirect:
                     log(f"Redirecting gateway {self.gateway_ip} ({self.gateway_mac}) -> "
                         f"{self.ha_ip}; main router {self.router_ip} ({self.router_mac})")
                 self.poison_gateway()
+                if now >= self.next_probe:
+                    self._send_poison_probe()
+                    self.next_probe = now + (60 if self.poison_verified else 10)
                 self.log_gateway_packets()
                 if now >= self.next_diag_log:
                     self.log_nat_counters()
