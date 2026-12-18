@@ -41,18 +41,41 @@ def run(cmd: list[str], check: bool = False):
     return result
 
 
+def count_nat_rules(binary: str) -> int | None:
+    """Number of existing nat rules visible through one iptables backend."""
+    result = run([binary, "-t", "nat", "-S"])
+    if result.returncode != 0:
+        return None
+    return sum(1 for line in result.stdout.splitlines() if line.startswith("-A "))
+
+
 def detect_iptables() -> bool:
-    """Pick a working iptables binary (nft or legacy)."""
+    """Pick the iptables backend that owns the live NAT hooks.
+
+    On HA OS the host firewall/docker may register the NAT hooks via
+    iptables-legacy while the add-on image's default `iptables` is the nft
+    flavor. NAT base chains at the same hook priority are only traversed for
+    the framework that registered first, so rules inserted with the wrong
+    backend are silently skipped (counters stay at 0). Prefer the backend
+    that can actually see the host's existing nat rules.
+    """
     global IPTABLES_BIN
-    for binary in ("iptables", "iptables-nft", "iptables-legacy"):
-        result = run([binary, "-t", "nat", "-L"])
-        if result.returncode == 0:
-            IPTABLES_BIN = binary
-            log(f"Using {binary} for NAT rules")
-            return True
-        error = (result.stderr or result.stdout).strip().replace("\n", " ")[:300]
-        log(f"{binary} probe failed (code {result.returncode}): {error}")
-    return False
+    best: str | None = None
+    best_rules = -1
+    for binary in ("iptables-legacy", "iptables-nft", "iptables"):
+        rules = count_nat_rules(binary)
+        if rules is None:
+            log(f"{binary}: not usable")
+            continue
+        log(f"{binary}: usable, {rules} existing nat rules")
+        if rules > best_rules:
+            best_rules = rules
+            best = binary
+    if best is None:
+        return False
+    IPTABLES_BIN = best
+    log(f"Using {best} for NAT rules ({best_rules} host rules visible)")
+    return True
 
 
 def iptables(*args: str):
