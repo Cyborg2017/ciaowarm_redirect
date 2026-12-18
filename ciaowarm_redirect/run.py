@@ -707,15 +707,39 @@ class AddonRedirect:
             if key not in self.seen_gateway_flows and len(self.seen_gateway_flows) < 30:
                 self.seen_gateway_flows.add(key)
                 proto_name = {6: "TCP", 17: "UDP", 1: "ICMP"}.get(proto, str(proto))
+                flags = ""
+                if proto == 6 and len(frame) >= 14 + ihl + 14:
+                    bits = frame[14 + ihl + 13]
+                    names = []
+                    for bit, name in ((0x01, "FIN"), (0x02, "SYN"), (0x04, "RST"),
+                                      (0x08, "PSH"), (0x10, "ACK")):
+                        if bits & bit:
+                            names.append(name)
+                    flags = " [" + ",".join(names) + "]" if names else ""
                 log(f"Gateway packet observed: {src_ip} -> {dst_ip}:{dport} "
-                    f"({proto_name}, {mac_note})")
+                    f"({proto_name}, {mac_note}{flags})")
 
     def log_nat_counters(self):
         """Log NAT chain hits to verify whether redirected packets reach this host."""
-        result = run([IPTABLES_BIN, "-t", "nat", "-L", NAT_CHAIN, "-v", "-n"])
-        output = " | ".join(
-            line.strip() for line in result.stdout.splitlines() if "DNAT" in line)
-        log(f"NAT rule counters: {output or 'none'}")
+        dnat = run([IPTABLES_BIN, "-t", "nat", "-L", NAT_CHAIN, "-v", "-n"])
+        dnat_out = " | ".join(
+            line.strip() for line in dnat.stdout.splitlines() if "DNAT" in line)
+        jump = run([IPTABLES_BIN, "-t", "nat", "-L", "PREROUTING", "-v", "-n"])
+        jump_out = " | ".join(
+            line.strip() for line in jump.stdout.splitlines() if "CW_LOCAL_NAT" in line)
+        log(f"NAT rule counters: dnat={dnat_out or 'none'} | jump={jump_out or 'none'}")
+
+    def log_gateway_conntrack(self):
+        """Dump the gateway's conntrack entries to see their NAT state."""
+        result = run(["conntrack", "-L", "-s", self.gateway_ip])
+        if result.returncode != 0:
+            return
+        lines = [line.strip() for line in result.stdout.splitlines()
+                 if line.strip() and not line.startswith("conntrack")]
+        if not lines:
+            log("Gateway conntrack: no entries")
+            return
+        log("Gateway conntrack: " + " || ".join(lines[:4]))
 
     def restore_gateway(self):
         for _ in range(8):
@@ -785,6 +809,7 @@ class AddonRedirect:
                 self.log_gateway_packets()
                 if now >= self.next_diag_log:
                     self.log_nat_counters()
+                    self.log_gateway_conntrack()
                     self.next_diag_log = now + 15
                 if now - last_check >= 2.0:
                     last_check = now
