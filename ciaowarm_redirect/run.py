@@ -205,6 +205,15 @@ def build_icmp_probe(router_ip: str, gateway_ip: str, own_mac: bytes,
     return gateway_mac + own_mac + struct.pack("!H", 0x0800) + ip + icmp
 
 
+def iface_is_promisc(iface: str) -> bool:
+    """Whether the interface is in promiscuous mode (sees other hosts' frames)."""
+    try:
+        with open(f"/sys/class/net/{iface}/flags", "r", encoding="ascii") as f:
+            return bool(int(f.read().strip(), 16) & 0x100)
+    except (OSError, ValueError):
+        return False
+
+
 def get_mac_from_neigh(ip: str) -> str | None:
     result = run(["ip", "neigh", "show", ip])
     match = re.search(r"lladdr\s+([0-9a-fA-F:]{17})", result.stdout)
@@ -422,6 +431,9 @@ class AddonRedirect:
         except OSError as err:
             log(f"Packet monitor unavailable: {err}")
             self.sniff_sock = None
+        if self.sniff_sock is not None and iface_is_promisc(self.iface):
+            log("Warning: interface is promiscuous; the packet monitor may observe "
+                "frames not addressed to this host")
         self.next_diag_log = 0.0
         self.next_probe = 0.0
         self.probe_seq = 0
@@ -671,21 +683,32 @@ class AddonRedirect:
                 continue
             dst_ip = socket.inet_ntoa(frame[30:34])
             proto = frame[23]
+            dport = None
+            if proto in (6, 17) and len(frame) >= 14 + ihl + 4:
+                dport = struct.unpack("!H", frame[14 + ihl + 2:14 + ihl + 4])[0]
+            dst_mac = frame[0:6]
+            if dst_mac == self.own_mac_bytes:
+                mac_note = "to us"
+            elif dst_mac == self.router_mac_bytes:
+                mac_note = "ADDRESSED TO ROUTER (poison not effective)"
+            else:
+                mac_note = "to " + ":".join(f"{b:02x}" for b in dst_mac)
             if proto == 1 and len(frame) >= 14 + ihl + 8:
                 icmp_type = frame[14 + ihl]
                 icmp_id = struct.unpack("!H", frame[14 + ihl + 4:14 + ihl + 6])[0]
                 if icmp_type == 0 and icmp_id == PROBE_ICMP_ID and not self.poison_verified:
-                    self.poison_verified = True
-                    log("ARP poisoning verified: gateway routes router-IP traffic "
-                        "to this host")
-            dport = None
-            if proto in (6, 17) and len(frame) >= 14 + ihl + 4:
-                dport = struct.unpack("!H", frame[14 + ihl + 2:14 + ihl + 4])[0]
+                    if dst_mac == self.own_mac_bytes:
+                        self.poison_verified = True
+                        log("ARP poisoning verified: gateway routes router-IP traffic "
+                            "to this host")
+                    else:
+                        log(f"Probe reply seen but {mac_note}; poisoning is NOT effective")
             key = (proto, dst_ip, dport)
             if key not in self.seen_gateway_flows and len(self.seen_gateway_flows) < 30:
                 self.seen_gateway_flows.add(key)
                 proto_name = {6: "TCP", 17: "UDP", 1: "ICMP"}.get(proto, str(proto))
-                log(f"Gateway packet observed: {src_ip} -> {dst_ip}:{dport} ({proto_name})")
+                log(f"Gateway packet observed: {src_ip} -> {dst_ip}:{dport} "
+                    f"({proto_name}, {mac_note})")
 
     def log_nat_counters(self):
         """Log NAT chain hits to verify whether redirected packets reach this host."""
